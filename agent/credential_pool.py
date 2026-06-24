@@ -841,15 +841,20 @@ class CredentialPool:
                     state = _load_provider_state(auth_store, "xai-oauth")
                     if not isinstance(state, dict):
                         return
-                    tokens = state.get("tokens")
+                    tokens = dict(state.get("tokens") or {})
                     if not isinstance(tokens, dict):
                         return
                     tokens["access_token"] = entry.access_token
                     if entry.refresh_token:
                         tokens["refresh_token"] = entry.refresh_token
-                    if entry.last_refresh:
-                        state["last_refresh"] = entry.last_refresh
-                    _store_provider_state(auth_store, "xai-oauth", state, set_active=False)
+                    auth_mod._save_xai_oauth_tokens(
+                        tokens,
+                        discovery=state.get("discovery") if isinstance(state.get("discovery"), dict) else None,
+                        redirect_uri=str(state.get("redirect_uri") or ""),
+                        last_refresh=entry.last_refresh,
+                        set_active=False,
+                    )
+                    return
 
                 else:
                     return

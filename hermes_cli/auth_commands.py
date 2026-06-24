@@ -165,6 +165,11 @@ def auth_add_command(args) -> None:
     provider = _normalize_provider(getattr(args, "provider", ""))
     if provider not in PROVIDER_REGISTRY and provider != "openrouter" and not provider.startswith(CUSTOM_POOL_PREFIX):
         raise SystemExit(f"Unknown provider: {provider}")
+    if auth_mod.is_root_owned_provider_in_profile_mode(provider):
+        raise SystemExit(
+            f"{provider} is root-owned. Run `hermes auth add {provider}` from the default profile; "
+            "named profiles inherit it automatically."
+        )
 
     requested_type = str(getattr(args, "auth_type", "") or "").strip().lower()
     if requested_type in {AUTH_TYPE_API_KEY, "api-key"}:
@@ -441,6 +446,11 @@ def auth_list_command(args) -> None:
 
 def auth_remove_command(args) -> None:
     provider = _normalize_provider(getattr(args, "provider", ""))
+    if auth_mod.is_root_owned_provider_in_profile_mode(provider):
+        raise SystemExit(
+            f"{provider} is root-owned. Run `hermes auth remove {provider} ...` from the default profile; "
+            "named profiles inherit it automatically."
+        )
     target = getattr(args, "target", None)
     if target is None:
         target = getattr(args, "index", None)
