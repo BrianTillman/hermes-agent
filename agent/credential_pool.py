@@ -464,9 +464,9 @@ def _write_through_provider_state_to_global_root(
     Only updates ``providers.<provider_id>`` in the root store; never touches
     the profile store (the caller already saved that). Swallows all errors — a
     failed write-through degrades to the pre-existing behavior (root stale), it
-    must never break the profile's own successful save. Mirrors
-    ``hermes_cli.auth._write_through_xai_oauth_to_global_root`` (which covers
-    the non-pool xAI refresh path) for the credential-pool refresh path.
+    must never break the profile's own successful save. xAI OAuth pool sync
+    routes through ``hermes_cli.auth._save_xai_oauth_tokens`` instead (root-
+    owned in profile mode); this helper remains for nous/codex.
     """
     try:
         global_path = auth_mod._global_auth_file_path()
@@ -938,15 +938,29 @@ class CredentialPool:
                     state = _load_provider_state(auth_store, "xai-oauth")
                     if not isinstance(state, dict):
                         return
-                    tokens = state.get("tokens")
-                    if not isinstance(tokens, dict):
+                    tokens = dict(state.get("tokens") or {})
+                    if not tokens:
                         return
                     tokens["access_token"] = entry.access_token
                     if entry.refresh_token:
                         tokens["refresh_token"] = entry.refresh_token
-                    if entry.last_refresh:
-                        state["last_refresh"] = entry.last_refresh
-                    _store_provider_state(auth_store, "xai-oauth", state, set_active=False)
+                    # Route through the root-owned saver so profile mode
+                    # never recreates local providers/credential_pool xAI
+                    # drift, and classic mode still preserves active_provider
+                    # unless the caller deliberately set it.
+                    auth_mod._save_xai_oauth_tokens(
+                        tokens,
+                        discovery=(
+                            state.get("discovery")
+                            if isinstance(state.get("discovery"), dict)
+                            else None
+                        ),
+                        redirect_uri=str(state.get("redirect_uri") or ""),
+                        last_refresh=entry.last_refresh,
+                        auth_mode=str(state.get("auth_mode") or "oauth_device_code"),
+                        set_active=False,
+                    )
+                    return
 
                 else:
                     return
@@ -1144,11 +1158,25 @@ class CredentialPool:
                     )
                     try:
                         with _auth_store_lock():
-                            auth_store = _load_auth_store()
-                            state = _load_provider_state(auth_store, "xai-oauth") or {}
+                            # Root-owned in profile mode: quarantine the root
+                            # grant and scrub profile drift. Classic mode
+                            # still clears the active store.
+                            q_path = auth_mod._global_auth_file_path()
+                            if q_path is not None:
+                                auth_store = (
+                                    _load_auth_store(q_path)
+                                    if q_path.exists()
+                                    else {}
+                                )
+                            else:
+                                auth_store = _load_auth_store()
+                            state = (
+                                auth_mod._direct_provider_state(auth_store, "xai-oauth")
+                                or {}
+                            )
                             if isinstance(state, dict):
-                                tokens = state.get("tokens") or {}
-                                if isinstance(tokens, dict):
+                                tokens = dict(state.get("tokens") or {})
+                                if tokens:
                                     store_refresh = str(tokens.get("refresh_token") or "").strip()
                                     entry_refresh = str(entry.refresh_token or "").strip()
                                     if not store_refresh or store_refresh == entry_refresh:
@@ -1163,8 +1191,16 @@ class CredentialPool:
                                             "relogin_required": True,
                                             "at": datetime.now(timezone.utc).isoformat(),
                                         }
-                                        _save_provider_state(auth_store, "xai-oauth", state)
-                                        _save_auth_store(auth_store)
+                                        _store_provider_state(
+                                            auth_store, "xai-oauth", state, set_active=False
+                                        )
+                                        auth_mod._save_auth_store(auth_store, q_path)
+                                        if q_path is not None:
+                                            profile_store = _load_auth_store()
+                                            if auth_mod._drop_root_owned_provider_material(
+                                                profile_store, "xai-oauth"
+                                            ):
+                                                _save_auth_store(profile_store)
                     except Exception as clear_exc:
                         logger.debug(
                             "Failed to clear terminal xAI OAuth state: %s", clear_exc

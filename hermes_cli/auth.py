@@ -118,6 +118,12 @@ XAI_OAUTH_DEVICE_CODE_URL = f"{XAI_OAUTH_ISSUER}/oauth2/device/code"
 # leaving brief but noisy credential-expiry gaps. Refresh up to one hour
 # early so ordinary runtime calls keep the token warm without user reauth.
 XAI_ACCESS_TOKEN_REFRESH_SKEW_SECONDS = 3600
+# xAI OAuth refresh tokens rotate on refresh. A profile-local shadow copy can
+# consume or quarantine the singleton chain and leave every other profile with a
+# revoked refresh token. Keep the xAI OAuth grant root-owned: named profiles may
+# read the default/root auth store and may write rotated tokens back to root,
+# but they must never persist their own providers/credential_pool xAI island.
+ROOT_OWNED_PROFILE_AUTH_PROVIDERS: FrozenSet[str] = frozenset({"xai-oauth"})
 QWEN_OAUTH_CLIENT_ID = "f0304373b74a44d2b584a3fb70ca9e56"
 QWEN_OAUTH_TOKEN_URL = "https://chat.qwen.ai/api/v1/oauth2/token"
 QWEN_ACCESS_TOKEN_REFRESH_SKEW_SECONDS = 120
@@ -944,6 +950,51 @@ def _global_auth_file_path() -> Optional[Path]:
     return global_root / "auth.json"
 
 
+def is_root_owned_profile_auth_provider(provider_id: str) -> bool:
+    """Return True for providers whose auth is owned by the default profile.
+
+    xAI OAuth is deliberately root-owned because its refresh tokens rotate on
+    use.  Letting named profiles persist shadow copies creates split-brain token
+    chains: one profile consumes or quarantines a refresh token, then every
+    other profile inherits stale state and falls through to later fallbacks.
+    """
+    return (provider_id or "").strip().lower() in ROOT_OWNED_PROFILE_AUTH_PROVIDERS
+
+
+def is_root_owned_provider_in_profile_mode(provider_id: str) -> bool:
+    """True when *provider_id* must read/write the global root from a profile."""
+    return is_root_owned_profile_auth_provider(provider_id) and _global_auth_file_path() is not None
+
+
+def _direct_provider_state(auth_store: Dict[str, Any], provider_id: str) -> Optional[Dict[str, Any]]:
+    providers = auth_store.get("providers")
+    if isinstance(providers, dict):
+        state = providers.get(provider_id)
+        if isinstance(state, dict):
+            return dict(state)
+    return None
+
+
+def _drop_root_owned_provider_material(auth_store: Dict[str, Any], provider_id: str) -> bool:
+    """Remove profile-local auth material for a root-owned provider.
+
+    ``active_provider`` is intentionally left alone: it is selection metadata,
+    not credential material.  The invariant enforced here is that named-profile
+    auth stores cannot hold provider state or credential-pool entries for the
+    root-owned provider.
+    """
+    changed = False
+    providers = auth_store.get("providers")
+    if isinstance(providers, dict) and provider_id in providers:
+        providers.pop(provider_id, None)
+        changed = True
+    pool = auth_store.get("credential_pool")
+    if isinstance(pool, dict) and provider_id in pool:
+        pool.pop(provider_id, None)
+        changed = True
+    return changed
+
+
 def _load_global_auth_store() -> Dict[str, Any]:
     """Load the global-root auth store (read-only fallback).
 
@@ -1186,21 +1237,26 @@ def _load_provider_state_with_source(
     global-root fallback state; persisting a rotated Nous refresh token only to
     the profile would leave the global/root store stale and cause the next
     process to replay an already-consumed refresh token.
+
+    Root-owned providers such as ``xai-oauth`` always resolve from the global
+    root in profile mode; stale profile-local state is ignored so it cannot
+    shadow the singleton token chain.
     """
-    providers = auth_store.get("providers")
-    if isinstance(providers, dict):
-        state = providers.get(provider_id)
-        if isinstance(state, dict):
-            return dict(state), _auth_file_path()
+    provider_id = (provider_id or "").strip().lower()
+    if is_root_owned_provider_in_profile_mode(provider_id):
+        global_path = _global_auth_file_path()
+        return _direct_provider_state(_load_global_auth_store(), provider_id), global_path
+
+    state = _direct_provider_state(auth_store, provider_id)
+    if state is not None:
+        return state, _auth_file_path()
 
     global_path = _global_auth_file_path()
     global_store = _load_global_auth_store()
     if global_store:
-        global_providers = global_store.get("providers")
-        if isinstance(global_providers, dict):
-            global_state = global_providers.get(provider_id)
-            if isinstance(global_state, dict):
-                return dict(global_state), global_path
+        global_state = _direct_provider_state(global_store, provider_id)
+        if global_state is not None:
+            return global_state, global_path
     return None, None
 
 
@@ -1208,12 +1264,10 @@ def _load_provider_state(auth_store: Dict[str, Any], provider_id: str) -> Option
     """Return a provider's persisted state.
 
     In profile mode, falls back to the global-root ``auth.json`` when the
-    profile has no entry for ``provider_id``. This mirrors the per-provider
-    shadowing already used by ``read_credential_pool``: workers spawned in a
-    profile can see providers (e.g. ``nous``) that were only authenticated at
-    global scope. Once the user runs ``hermes auth login <provider>`` inside
-    the profile, the profile state fully shadows the global state on the next
-    read. See issue #18594 follow-up.
+    profile has no entry for ``provider_id``. Root-owned providers such as
+    ``xai-oauth`` always resolve from the global root in profile mode; stale
+    profile-local state is ignored so it cannot shadow the singleton token
+    chain.
     """
     state, _source_path = _load_provider_state_with_source(auth_store, provider_id)
     return state
@@ -1298,21 +1352,15 @@ def get_auth_provider_display_name(provider_id: str) -> str:
     return SERVICE_PROVIDER_NAMES.get(normalized, provider_id)
 
 
-def read_credential_pool(provider_id: Optional[str] = None) -> Dict[str, Any]:
+def read_credential_pool(provider_id: Optional[str] = None) -> Any:
     """Return the persisted credential pool, or one provider slice.
 
-    In profile mode, the profile's credential pool is authoritative. If a
-    provider has no entries in the profile, entries from the global-root
-    ``auth.json`` are used as a read-only fallback — so workers spawned in a
-    profile can see providers that were only authenticated at global scope.
-
-    Profile entries always win: the global fallback only applies per-provider
-    when the profile has zero entries for that provider. Once the user runs
-    ``hermes auth add <provider>`` inside the profile, profile entries
-    fully shadow global for that provider on the next read.
-
-    Writes always go to the profile (``write_credential_pool`` is unchanged).
-    See issue #18594 follow-up.
+    In profile mode, a named profile's pool is authoritative unless the
+    provider is root-owned. Root-owned providers (currently ``xai-oauth``)
+    always read the global-root pool so stale profile-local entries cannot
+    shadow the single rotating OAuth grant. When the full pool is requested
+    (``provider_id is None``), root xAI entries overlay the merge and local
+    xAI is removed from the view when root has none.
     """
     auth_store = _load_auth_store()
     pool = auth_store.get("credential_pool")
@@ -1325,17 +1373,34 @@ def read_credential_pool(provider_id: Optional[str] = None) -> Dict[str, Any]:
     if isinstance(maybe_global_pool, dict):
         global_pool = maybe_global_pool
 
+    root_owned_in_profile = _global_auth_file_path() is not None
+
     if provider_id is None:
         merged = dict(pool)
         for gp_key, gp_entries in global_pool.items():
             if not isinstance(gp_entries, list) or not gp_entries:
+                continue
+            if root_owned_in_profile and is_root_owned_profile_auth_provider(gp_key):
+                merged[gp_key] = list(gp_entries)
                 continue
             # Per-provider shadowing: profile wins whenever it has ANY entries.
             existing = merged.get(gp_key)
             if isinstance(existing, list) and existing:
                 continue
             merged[gp_key] = list(gp_entries)
+        if root_owned_in_profile:
+            for root_owned in ROOT_OWNED_PROFILE_AUTH_PROVIDERS:
+                root_entries = global_pool.get(root_owned)
+                if isinstance(root_entries, list) and root_entries:
+                    merged[root_owned] = list(root_entries)
+                else:
+                    merged.pop(root_owned, None)
         return merged
+
+    provider_id = (provider_id or "").strip().lower()
+    if is_root_owned_provider_in_profile_mode(provider_id):
+        global_entries = global_pool.get(provider_id)
+        return list(global_entries) if isinstance(global_entries, list) else []
 
     provider_entries = pool.get(provider_id)
     if isinstance(provider_entries, list) and provider_entries:
@@ -1343,6 +1408,65 @@ def read_credential_pool(provider_id: Optional[str] = None) -> Dict[str, Any]:
     # Profile has no entries for this provider — fall back to global.
     global_entries = global_pool.get(provider_id)
     return list(global_entries) if isinstance(global_entries, list) else []
+
+
+def _merge_credential_pool_entries(
+    provider_id: str,
+    entries: List[Dict[str, Any]],
+    existing_list: List[Any],
+    *,
+    removed_ids: Optional[Iterable[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Sanitize *entries* and merge concurrent on-disk credentials not present."""
+    removed = {rid for rid in (removed_ids or ()) if rid}
+    sanitized_entries = [
+        sanitize_borrowed_credential_payload(entry, provider_id)
+        if isinstance(entry, dict) else entry
+        for entry in entries
+    ]
+    new_ids = {
+        entry.get("id")
+        for entry in sanitized_entries
+        if isinstance(entry, dict) and entry.get("id")
+    }
+    merged: List[Dict[str, Any]] = list(sanitized_entries)
+    for disk_entry in existing_list:
+        if not isinstance(disk_entry, dict):
+            continue
+        disk_id = disk_entry.get("id")
+        if not disk_id or disk_id in new_ids or disk_id in removed:
+            continue
+        merged.append(sanitize_borrowed_credential_payload(disk_entry, provider_id))
+    return merged
+
+
+def _write_credential_pool_to_store(
+    provider_id: str,
+    entries: List[Dict[str, Any]],
+    *,
+    target_path: Optional[Path] = None,
+    removed_ids: Optional[Iterable[str]] = None,
+) -> Path:
+    if target_path is not None:
+        auth_store = _load_auth_store(target_path) if target_path.exists() else {
+            "version": AUTH_STORE_VERSION,
+            "providers": {},
+        }
+    else:
+        auth_store = _load_auth_store()
+    pool = auth_store.get("credential_pool")
+    if not isinstance(pool, dict):
+        pool = {}
+        auth_store["credential_pool"] = pool
+    existing = pool.get(provider_id)
+    existing_list = existing if isinstance(existing, list) else []
+    pool[provider_id] = _merge_credential_pool_entries(
+        provider_id,
+        entries,
+        existing_list,
+        removed_ids=removed_ids,
+    )
+    return _save_auth_store(auth_store, target_path)
 
 
 def write_credential_pool(
@@ -1364,36 +1488,43 @@ def write_credential_pool(
 
     Pass ``removed_ids`` for entries the caller intentionally removed, so the
     merge does not resurrect them from the on-disk copy.
+
+    Root-owned providers are special in profile mode: non-empty writes are
+    routed to the global/root store, while empty writes only clean stale local
+    profile material. This prevents named profiles from recreating local xAI
+    OAuth pools that shadow the default profile's rotating token chain.
     """
-    removed = {rid for rid in (removed_ids or ()) if rid}
+    provider_id = (provider_id or "").strip().lower()
     with _auth_store_lock():
-        auth_store = _load_auth_store()
-        pool = auth_store.get("credential_pool")
-        if not isinstance(pool, dict):
-            pool = {}
-            auth_store["credential_pool"] = pool
-        sanitized_entries = [
-            sanitize_borrowed_credential_payload(entry, provider_id)
-            if isinstance(entry, dict) else entry
-            for entry in entries
-        ]
-        existing = pool.get(provider_id)
-        existing_list = existing if isinstance(existing, list) else []
-        new_ids = {
-            entry.get("id")
-            for entry in sanitized_entries
-            if isinstance(entry, dict) and entry.get("id")
-        }
-        merged: List[Dict[str, Any]] = list(sanitized_entries)
-        for disk_entry in existing_list:
-            if not isinstance(disk_entry, dict):
-                continue
-            disk_id = disk_entry.get("id")
-            if not disk_id or disk_id in new_ids or disk_id in removed:
-                continue
-            merged.append(sanitize_borrowed_credential_payload(disk_entry, provider_id))
-        pool[provider_id] = merged
-        return _save_auth_store(auth_store)
+        if is_root_owned_provider_in_profile_mode(provider_id):
+            global_path = _global_auth_file_path()
+            if entries:
+                if global_path is None:
+                    raise RuntimeError(
+                        f"No global auth store available for root-owned provider {provider_id}"
+                    )
+                saved_path = _write_credential_pool_to_store(
+                    provider_id,
+                    entries,
+                    target_path=global_path,
+                    removed_ids=removed_ids,
+                )
+                profile_store = _load_auth_store()
+                if _drop_root_owned_provider_material(profile_store, provider_id):
+                    _save_auth_store(profile_store)
+                return saved_path
+
+            # Empty write in profile mode: clean local drift only; leave root.
+            profile_store = _load_auth_store()
+            if _drop_root_owned_provider_material(profile_store, provider_id):
+                return _save_auth_store(profile_store)
+            return _auth_file_path()
+
+        return _write_credential_pool_to_store(
+            provider_id,
+            entries,
+            removed_ids=removed_ids,
+        )
 
 
 def suppress_credential_source(provider_id: str, source: str) -> None:
@@ -3900,11 +4031,17 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
             auth_store = _load_auth_store()
     else:
         auth_store = _load_auth_store()
-    state = _xai_oauth_state_from_store(auth_store)
-    if not _xai_oauth_state_has_usable_tokens(state):
-        global_state = _xai_oauth_state_from_store(_load_global_auth_store())
-        if _xai_oauth_state_has_usable_tokens(global_state):
-            state = global_state
+
+    if is_root_owned_provider_in_profile_mode("xai-oauth"):
+        # In named profiles xAI is root-owned. Ignore any stale local provider
+        # state or pool entries; they are drift, not authority.
+        state = _xai_oauth_state_from_store(_load_global_auth_store())
+    else:
+        state = _xai_oauth_state_from_store(auth_store)
+        if not _xai_oauth_state_has_usable_tokens(state):
+            global_state = _xai_oauth_state_from_store(_load_global_auth_store())
+            if _xai_oauth_state_has_usable_tokens(global_state):
+                state = global_state
     if not state:
         raise AuthError(
             "No xAI OAuth credentials stored. Select xAI Grok OAuth (SuperGrok / Premium+) in `hermes model`.",
@@ -3944,60 +4081,29 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> Dict[str, Any]:
     }
 
 
-def _profile_has_own_xai_oauth_state(auth_store: Dict[str, Any]) -> bool:
-    """True when this store has its OWN ``providers.xai-oauth`` block.
-
-    Distinguishes a profile that genuinely shadows the root xAI grant from
-    one that only *reads* root via ``_load_provider_state``'s fallback. Only
-    the latter needs the refresh write-through below.
-    """
-    providers = auth_store.get("providers")
-    return isinstance(providers, dict) and isinstance(providers.get("xai-oauth"), dict)
-
-
-def _write_through_xai_oauth_to_global_root(state: Dict[str, Any]) -> None:
-    """Persist a rotated xAI OAuth ``state`` into the global-root auth.json.
-
-    Best-effort write-through for the multi-profile rotation hazard (#43589):
-    xAI rotates the refresh_token on every refresh, so when a profile session
-    refreshes a grant it resolved from the root fallback, the rotated chain
-    must land back in root. Otherwise root keeps a now-revoked refresh token
-    and every other profile reading the stale root grant dies with
-    ``invalid_grant`` once its access token expires.
-
-    Only updates ``providers.xai-oauth`` in the root store; never touches the
-    profile store (the caller already saved that). Swallows all errors — a
-    failed write-through degrades to the pre-existing behavior (root stale),
-    it must never break the profile's own successful save.
-    """
-    global_path = _global_auth_file_path()
-    if global_path is None:
-        # Classic mode (profile == root); the profile save already hit root.
-        return
-    # Seat belt: under pytest, refuse to write the real user's
-    # ~/.hermes/auth.json even when HERMES_HOME points at a profile path
-    # (mirrors the read-side guard in _load_global_auth_store). Uses the
-    # unmodified HOME env, not Path.home() which fixtures may monkeypatch.
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        real_home_env = os.environ.get("HOME", "")
-        if real_home_env:
-            real_root = Path(real_home_env) / ".hermes" / "auth.json"
-            try:
-                if global_path.resolve(strict=False) == real_root.resolve(strict=False):
-                    return
-            except Exception:
-                return
-    try:
-        if global_path.exists():
-            global_store = _load_auth_store(global_path)
-        else:
-            global_store = {}
-        if not isinstance(global_store, dict):
-            return
-        _store_provider_state(global_store, "xai-oauth", dict(state), set_active=False)
-        _save_auth_store(global_store, global_path)
-    except Exception as exc:  # pragma: no cover - best effort
-        logger.debug("xAI OAuth: write-through to global root failed: %s", exc)
+def _save_xai_oauth_state_to_store(
+    auth_store: Dict[str, Any],
+    tokens: Dict[str, Any],
+    *,
+    discovery: Optional[Dict[str, Any]] = None,
+    redirect_uri: str = "",
+    last_refresh: Optional[str] = None,
+    auth_mode: str = "oauth_device_code",
+    set_active: bool = False,
+) -> Dict[str, Any]:
+    state = _direct_provider_state(auth_store, "xai-oauth") or {}
+    state["tokens"] = tokens
+    state["last_refresh"] = last_refresh
+    state["auth_mode"] = auth_mode
+    if discovery:
+        existing_discovery = state.get("discovery")
+        merged_discovery = dict(existing_discovery) if isinstance(existing_discovery, dict) else {}
+        merged_discovery.update(discovery)
+        state["discovery"] = merged_discovery
+    if redirect_uri:
+        state["redirect_uri"] = redirect_uri
+    _store_provider_state(auth_store, "xai-oauth", state, set_active=set_active)
+    return state
 
 
 def _save_xai_oauth_tokens(
@@ -4007,28 +4113,55 @@ def _save_xai_oauth_tokens(
     redirect_uri: str = "",
     last_refresh: Optional[str] = None,
     auth_mode: str = "oauth_device_code",
+    set_active: bool = True,
 ) -> None:
+    """Persist xAI OAuth tokens.
+
+    In profile mode the grant is root-owned: write only the global/default
+    auth store and scrub any local ``providers.xai-oauth`` /
+    ``credential_pool.xai-oauth`` drift. Classic/default mode writes the
+    active store normally. Root write failures raise — they must not fall
+    back to creating profile-local xAI material.
+    """
     if last_refresh is None:
         last_refresh = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     with _auth_store_lock():
+        global_path = _global_auth_file_path()
+        if global_path is not None:
+            global_store = _load_auth_store(global_path) if global_path.exists() else {
+                "version": AUTH_STORE_VERSION,
+                "providers": {},
+            }
+            _save_xai_oauth_state_to_store(
+                global_store,
+                tokens,
+                discovery=discovery,
+                redirect_uri=redirect_uri,
+                last_refresh=last_refresh,
+                auth_mode=auth_mode,
+                set_active=False,
+            )
+            _save_auth_store(global_store, global_path)
+
+            # Clean local drift in the profile store, but never persist xAI
+            # material there. This makes profile refreshes self-healing
+            # instead of creating the next shadow copy.
+            profile_store = _load_auth_store()
+            if _drop_root_owned_provider_material(profile_store, "xai-oauth"):
+                _save_auth_store(profile_store)
+            return
+
         auth_store = _load_auth_store()
-        # A profile that lacks its own xai-oauth block is reading the root
-        # grant through _load_provider_state's fallback. When such a profile
-        # refreshes the (rotating) grant, we must write the rotated chain back
-        # to root too, or root is left holding a revoked refresh token (#43589).
-        write_through_to_root = not _profile_has_own_xai_oauth_state(auth_store)
-        state = _load_provider_state(auth_store, "xai-oauth") or {}
-        state["tokens"] = tokens
-        state["last_refresh"] = last_refresh
-        state["auth_mode"] = auth_mode
-        if discovery:
-            state["discovery"] = discovery
-        if redirect_uri:
-            state["redirect_uri"] = redirect_uri
-        _save_provider_state(auth_store, "xai-oauth", state)
+        _save_xai_oauth_state_to_store(
+            auth_store,
+            tokens,
+            discovery=discovery,
+            redirect_uri=redirect_uri,
+            last_refresh=last_refresh,
+            auth_mode=auth_mode,
+            set_active=set_active,
+        )
         _save_auth_store(auth_store)
-        if write_through_to_root:
-            _write_through_xai_oauth_to_global_root(state)
 
 
 def _xai_access_token_is_expiring(access_token: str, skew_seconds: int = 0) -> bool:
@@ -4363,6 +4496,7 @@ def _refresh_xai_oauth_tokens(
         redirect_uri=redirect_uri,
         last_refresh=refreshed["last_refresh"],
         auth_mode=auth_mode,
+        set_active=False,
     )
     return updated_tokens
 
@@ -4421,9 +4555,19 @@ def resolve_xai_oauth_runtime_credentials(
                         # Terminal failure (HTTP 400/401/403 — invalid_grant, token revoked).
                         # Clear dead tokens from auth.json so subsequent sessions fail fast
                         # without a network retry. Mirrors credential_pool.py quarantine.
+                        # In profile mode the grant is root-owned — quarantine root and
+                        # scrub any local xAI drift rather than writing a shadow copy.
                         try:
-                            _q_store = _load_auth_store()
-                            _q_state = _load_provider_state(_q_store, "xai-oauth") or {}
+                            _q_path = _global_auth_file_path()
+                            if _q_path is not None:
+                                _q_store = (
+                                    _load_auth_store(_q_path)
+                                    if _q_path.exists()
+                                    else {"version": AUTH_STORE_VERSION, "providers": {}}
+                                )
+                            else:
+                                _q_store = _load_auth_store()
+                            _q_state = _direct_provider_state(_q_store, "xai-oauth") or {}
                             _q_tokens = dict(_q_state.get("tokens") or {})
                             _q_tokens.pop("access_token", None)
                             _q_tokens.pop("refresh_token", None)
@@ -4437,7 +4581,11 @@ def resolve_xai_oauth_runtime_credentials(
                                 "at": datetime.now(timezone.utc).isoformat(),
                             }
                             _store_provider_state(_q_store, "xai-oauth", _q_state, set_active=False)
-                            _save_auth_store(_q_store)
+                            _save_auth_store(_q_store, _q_path)
+                            if _q_path is not None:
+                                _profile_store = _load_auth_store()
+                                if _drop_root_owned_provider_material(_profile_store, "xai-oauth"):
+                                    _save_auth_store(_profile_store)
                         except Exception as _save_exc:
                             logger.debug(
                                 "xAI OAuth: failed to persist quarantined state: %s", _save_exc,
